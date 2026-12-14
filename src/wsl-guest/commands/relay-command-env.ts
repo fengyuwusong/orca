@@ -2,6 +2,8 @@ import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
 import { gitCredentialPromptGuardEnv } from '../../shared/git/commands/git-credential-prompt-env'
 import { UNTRANSLATED_GIT_OUTPUT_ENV } from '../../shared/git/commands/git-output-locale'
+import { buildPosixCommandPathLookupScript } from '../../shared/shell/command-resolution/posix-command-path-lookup'
+import { SHIM_ENV_KEYS } from '../../shared/shell/command-resolution/version-manager-shims'
 
 const POSIX_RELAY_PATH_FALLBACKS = ['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin']
 const WINDOWS_RELAY_PATH_FALLBACKS = [
@@ -169,4 +171,39 @@ export function buildRelayUnattendedGitEnv(
   // GCM can open OAuth UI without usable stdin; unattended RPCs must suppress it.
   const env = gitCredentialPromptGuardEnv(buildRelayGitEnv(baseEnv, platform), platform)
   return env
+}
+
+export function parseRelayLoginEnv(output: string, prefix: string): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line.startsWith(prefix)) {
+      continue
+    }
+    const payload = line.slice(prefix.length)
+    const eq = payload.indexOf('=')
+    if (eq > 0) {
+      env[payload.slice(0, eq)] = payload.slice(eq + 1)
+    }
+  }
+  return env
+}
+
+export function buildRelayShCommandLookupScript(
+  command: string,
+  pathPrefix: string,
+  envPrefix: string
+): string {
+  // Why: login shells may define aliases or functions that mask the PATH executable.
+  return [
+    // Skip Windows-mount shims appended by WSL, matching host-side guest-agent detection.
+    buildPosixCommandPathLookupScript(
+      { kind: 'literal', value: command },
+      { skipWindowsMountDirs: true }
+    ),
+    'if [ -n "$resolved" ]; then',
+    `printf '${pathPrefix}%s\\n' "$resolved"`,
+    `for _k in ${SHIM_ENV_KEYS.join(' ')}; do eval "_v=\\\${$_k:-}"; [ -n "$_v" ] && printf '${envPrefix}%s=%s\\n' "$_k" "$_v"; done`,
+    'fi'
+  ].join('\n')
 }
