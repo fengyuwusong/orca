@@ -69,7 +69,12 @@ function readActiveRows(dbPath: string) {
   try {
     return db
       .prepare('SELECT id, integration_id, active FROM credential ORDER BY id ASC')
-      .all() as { id: string; integration_id: string; active: number }[]
+      .all()
+      .map((r) => ({
+        id: String(r.id),
+        integration_id: String(r.integration_id),
+        active: Number(r.active)
+      }))
   } finally {
     db.close()
   }
@@ -212,15 +217,8 @@ describe.skipIf(process.platform === 'win32')('OpenCode shared database lifecycl
 
     reconcileLegacyAndSharedCredentials(legDb, shDb, ['openai'], ['crd_oauth_1'])
     const dbCheck = new SyncDatabase(shDb, { readonly: true, fileMustExist: true })
-    expect(
-      JSON.parse(
-        (
-          dbCheck.prepare('SELECT value FROM credential WHERE id = ?').get('crd_oauth_1') as {
-            value: string
-          }
-        ).value
-      ).access
-    ).toBe('tok-v2')
+    const row = dbCheck.prepare('SELECT value FROM credential WHERE id = ?').get('crd_oauth_1')
+    expect(JSON.parse(String(row?.value)).access).toBe('tok-v2')
     dbCheck.close()
 
     const dbMut = new SyncDatabase(legDb)
@@ -278,9 +276,9 @@ describe.skipIf(process.platform === 'win32')('OpenCode shared database lifecycl
     await restarted.ensureSharedOpenCodeReady()
     expect(restarted.list('opencode').activeAccountId).toBe(addedB.activeAccountId)
     const dbCheck = new SyncDatabase(dbPath, { readonly: true })
-    expect(
-      (dbCheck.prepare('SELECT id FROM credential WHERE active = 1').get() as { id: string }).id
-    ).toBe('crd_b')
+    expect(String(dbCheck.prepare('SELECT id FROM credential WHERE active = 1').get()?.id)).toBe(
+      'crd_b'
+    )
     dbCheck.close()
   })
 })
