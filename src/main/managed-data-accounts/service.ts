@@ -1,22 +1,26 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { getAppEnvironment } from '../../shared/app-lifecycle/app-environment'
-import { writeSecureFile } from '../../shared/secure-storage/secure-file'
 import type {
   ManagedDataAccountProvider,
   ManagedDataAccountsState
 } from '../../shared/agent-accounts/managed-account-types'
 import { captureDataAccountCredentials } from './credential-capture'
-import * as launchEnv from './launch-environment'
 import { ManagedDataAccountProfileRemoval } from './profile-removal'
 import * as ocState from './managed-data-account-state'
 import * as ocStore from './opencode-shared-store'
+import { captureManagedDataAccountOriginalEnvironment } from '../../shared/agent-launch/environment/managed-data-account-environment'
+
+const MAX_INLINE_AUTH_BASELINES = 64
+const MAX_INLINE_AUTH_BYTES = 64 * 1024
+
+type InlineAuthBaseline = { value: string; selections: Set<string> }
 
 export class ManagedDataAccountService {
   private pending: Promise<unknown> = Promise.resolve()
   private readonly listeners = new Set<() => void>()
-  private readonly inlineAuthBaselines = new Map<string, launchEnv.InlineAuthBaseline>()
+  private readonly inlineAuthBaselines = new Map<string, InlineAuthBaseline>()
   private readonly profileRemoval: ManagedDataAccountProfileRemoval
 
   constructor(
@@ -34,6 +38,7 @@ export class ManagedDataAccountService {
         void this.mutate(async () => {
           const state = this.list(provider)
           await this.profileRemoval.retry(provider, new Set(state.accounts.map((a) => a.id)), state)
+          ocState.reconcileSharedOpenCodeStartup(this.ocCallbacks(), provider, state)
         }).catch(() => {
           console.warn(
             '[managed-data-accounts] Could not read accounts for private directory cleanup.'
@@ -134,13 +139,9 @@ export class ManagedDataAccountService {
   ensureSharedOpenCodeReady() {
     return this.mutate(async () => {
       const state = this.list('opencode')
-      return state.activeAccountId
-        ? ocState.selectOrEnrollOpenCodeAccount(
-            this.ocCallbacks(),
-            state,
-            state.activeAccountId,
-            false
-          )
+      const active = state.activeAccountId
+      return active
+        ? ocState.selectOrEnrollOpenCodeAccount(this.ocCallbacks(), state, active, false)
         : state
     })
   }
@@ -197,13 +198,45 @@ export class ManagedDataAccountService {
     )
   }
 
-  captureOriginalEnvironment = (env: Record<string, string>, selected: Record<string, string>) =>
-    launchEnv.captureInlineAuthBaseline(this.inlineAuthBaselines, env, selected)
+  captureOriginalEnvironment(
+    environment: Record<string, string>,
+    selected: Record<string, string>
+  ): void {
+    const value = environment.OPENCODE_AUTH_CONTENT
+    let reference: string | undefined
+    if (value && selected.OPENCODE_AUTH_CONTENT === '') {
+      if (Buffer.byteLength(value, 'utf8') > MAX_INLINE_AUTH_BYTES) {
+        throw new Error('Inline authentication exceeds the managed launch limit.')
+      }
+      const selection = JSON.stringify([selected.XDG_DATA_HOME, selected.XDG_STATE_HOME])
+      const existing = [...this.inlineAuthBaselines].find(([, entry]) => entry.value === value)
+      if (existing) {
+        const [id, entry] = existing
+        if (
+          !entry.selections.has(selection) &&
+          entry.selections.size >= MAX_INLINE_AUTH_BASELINES
+        ) {
+          throw new Error('Managed inline authentication context limit reached.')
+        }
+        entry.selections.add(selection)
+        reference = id
+      } else {
+        if (this.inlineAuthBaselines.size >= MAX_INLINE_AUTH_BASELINES) {
+          throw new Error('Managed inline authentication baseline limit reached.')
+        }
+        reference = randomUUID()
+        this.inlineAuthBaselines.set(reference, { value, selections: new Set([selection]) })
+      }
+    }
+    captureManagedDataAccountOriginalEnvironment(environment, reference)
+  }
 
   restoreOriginalEnvironment = (env: Record<string, string | undefined>) =>
-    launchEnv.restoreInlineAuthBaseline(this.inlineAuthBaselines, env)
+    ocState.restoreInlineAuthBaseline(this.inlineAuthBaselines, env)
 
-  clearInlineAuthBaselines = () => this.inlineAuthBaselines.clear()
+  clearInlineAuthBaselines(): void {
+    this.inlineAuthBaselines.clear()
+  }
 
   environmentForAccount(
     provider: ManagedDataAccountProvider,
@@ -220,9 +253,7 @@ export class ManagedDataAccountService {
   private ocCallbacks = () => ({
     root: this.root,
     assertOwned: (p: string) => this.assertOwned(p),
-    writeState: (next: ManagedDataAccountsState) => this.writeState('opencode', next),
-    persist: (next: ManagedDataAccountsState) => this.persist('opencode', next),
-    notify: () => this.notifyChanged()
+    persist: (next: ManagedDataAccountsState) => this.persist('opencode', next)
   })
 
   onChanged(listener: () => void): () => void {
@@ -261,45 +292,14 @@ export class ManagedDataAccountService {
     return checked
   }
 
-  private readState(path: string): ManagedDataAccountsState {
-    this.assertOwned(path)
-    return ocState.managedDataAccountStateSchema.parse(JSON.parse(readFileSync(path, 'utf8')))
-  }
+  private readState = (path: string) => ocState.readAccountStateFile(this.root, path)
 
-  private writeState(
-    provider: ManagedDataAccountProvider,
-    state: ManagedDataAccountsState
-  ): ManagedDataAccountsState {
-    const checked = ocState.managedDataAccountStateSchema.parse(state)
-    const path = join(this.root, provider, 'accounts.json')
-    if (existsSync(path)) {
-      this.assertOwned(path)
-    }
-    if (!writeSecureFile(path, JSON.stringify(checked), { durable: true })) {
-      throw new Error('Could not restrict account metadata permissions.')
-    }
-    return checked
-  }
+  private writeState = (p: ManagedDataAccountProvider, state: ManagedDataAccountsState) =>
+    ocState.writeAccountStateFile(this.root, p, state)
 
-  private notifyChanged(): void {
-    for (const listener of this.listeners) {
-      try {
-        listener()
-      } catch {
-        console.warn('[managed-data-accounts] Account change listener failed.')
-      }
-    }
-  }
+  private notifyChanged = () => ocState.notifyAccountListeners(this.listeners)
 
-  private assertOwned(path: string): void {
-    if (
-      lstatSync(this.root).isSymbolicLink() ||
-      lstatSync(path).isSymbolicLink() ||
-      !realpathSync(path).startsWith(realpathSync(this.root) + sep)
-    ) {
-      throw new Error('Managed account path is outside Orca account storage.')
-    }
-  }
+  private assertOwned = (path: string) => ocState.assertOwnedAccountPath(this.root, path)
 
   private mutate<T>(operation: () => Promise<T>): Promise<T> {
     const next = this.pending.then(operation)

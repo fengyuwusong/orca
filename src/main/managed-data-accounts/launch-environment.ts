@@ -1,75 +1,14 @@
-import { randomUUID } from 'node:crypto'
 import type { TuiAgent } from '../../shared/agent-launch/catalog/tui-agent'
 import type { ManagedDataAccountProvider } from '../../shared/agent-accounts/managed-account-types'
 import { getManagedDataAccountService, type ManagedDataAccountService } from './service'
 import { isSharedOpenCodeAccount } from './opencode-shared-store'
-import {
-  captureManagedDataAccountOriginalEnvironment,
-  MANAGED_DATA_ACCOUNT_BASELINE_ENV_KEYS,
-  restoreManagedDataAccountEnvironment
-} from '../../shared/agent-launch/environment/managed-data-account-environment'
+import { MANAGED_DATA_ACCOUNT_BASELINE_ENV_KEYS } from '../../shared/agent-launch/environment/managed-data-account-environment'
 import { getAgentLaunchExecutableName } from '../../shared/agent-launch/startup/agent-command-line-intent'
 import {
   MANAGED_DATA_ACCOUNT_RESUME_ENV,
   SHARED_OPENCODE_DATA_ACCOUNT_RESUME_ID,
   SYSTEM_DATA_ACCOUNT_RESUME_ID
 } from '../../shared/agent-launch/environment/managed-data-account-resume'
-
-const MAX_INLINE_AUTH_BASELINES = 64
-const MAX_INLINE_AUTH_BYTES = 64 * 1024
-
-export type InlineAuthBaseline = { value: string; selections: Set<string> }
-
-export function captureInlineAuthBaseline(
-  baselines: Map<string, InlineAuthBaseline>,
-  environment: Record<string, string>,
-  selected: Record<string, string>
-): void {
-  const value = environment.OPENCODE_AUTH_CONTENT
-  let reference: string | undefined
-  if (value && selected.OPENCODE_AUTH_CONTENT === '') {
-    if (Buffer.byteLength(value, 'utf8') > MAX_INLINE_AUTH_BYTES) {
-      throw new Error('Inline authentication exceeds the managed launch limit.')
-    }
-    const selection = JSON.stringify([selected.XDG_DATA_HOME, selected.XDG_STATE_HOME])
-    const existing = [...baselines].find(([, entry]) => entry.value === value)
-    if (existing) {
-      const [id, entry] = existing
-      if (!entry.selections.has(selection) && entry.selections.size >= MAX_INLINE_AUTH_BASELINES) {
-        throw new Error('Managed inline authentication context limit reached.')
-      }
-      entry.selections.add(selection)
-      reference = id
-    } else {
-      if (baselines.size >= MAX_INLINE_AUTH_BASELINES) {
-        throw new Error('Managed inline authentication baseline limit reached.')
-      }
-      reference = randomUUID()
-      baselines.set(reference, { value, selections: new Set([selection]) })
-    }
-  }
-  captureManagedDataAccountOriginalEnvironment(environment, reference)
-}
-
-export function restoreInlineAuthBaseline(
-  baselines: Map<string, InlineAuthBaseline>,
-  environment: Record<string, string | undefined>
-): void {
-  const selection = JSON.stringify([
-    environment.ORCA_DATA_ACCOUNT_DATA_HOME,
-    environment.ORCA_DATA_ACCOUNT_STATE_HOME
-  ])
-  const ownsSelection =
-    environment.ORCA_DATA_ACCOUNT_PROVIDER === 'opencode' &&
-    environment.OPENCODE_AUTH_CONTENT === '' &&
-    environment.OPENCODE_DB === 'opencode.db' &&
-    environment.XDG_DATA_HOME === environment.ORCA_DATA_ACCOUNT_DATA_HOME &&
-    environment.XDG_STATE_HOME === environment.ORCA_DATA_ACCOUNT_STATE_HOME
-  restoreManagedDataAccountEnvironment(environment, true, (reference) => {
-    const baseline = baselines.get(reference)
-    return ownsSelection && baseline?.selections.has(selection) ? baseline.value : undefined
-  })
-}
 
 /** Returns the saved profile the launch runs on (null for the user's own store), or null when none applies. */
 export function applyManagedDataAccountEnvironment(

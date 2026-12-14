@@ -92,44 +92,35 @@ export function readValidatedOpenCodeCredentials(
   }
   const byInt = new Map<string, OpenCodeCapturedCredential>()
   for (const r of rows) {
-    const {
-      id,
-      integration_id: intId,
-      label,
-      value,
-      connector_id,
-      method_id,
-      time_created,
-      time_updated
-    } = r
     if (
-      typeof id !== 'string' ||
-      !id ||
-      typeof intId !== 'string' ||
-      typeof label !== 'string' ||
-      typeof value !== 'string'
+      typeof r.id !== 'string' ||
+      !r.id ||
+      typeof r.integration_id !== 'string' ||
+      typeof r.label !== 'string' ||
+      typeof r.value !== 'string'
     ) {
       throw new Error('Unsupported OpenCode credential database.')
     }
     let val: unknown
     try {
-      val = JSON.parse(value)
+      val = JSON.parse(r.value)
     } catch {
       throw new Error('Unsupported OpenCode credential format.')
     }
     if (!credential.safeParse(val).success) {
       throw new Error('Unsupported OpenCode credential format.')
     }
-    if (!byInt.has(intId)) {
-      byInt.set(intId, {
-        id,
-        integrationId: intId,
-        label,
-        value,
-        connectorId: typeof connector_id === 'string' ? connector_id : null,
-        methodId: typeof method_id === 'string' ? method_id : null,
-        timeCreated: typeof time_created === 'number' ? time_created : Date.now(),
-        timeUpdated: typeof time_updated === 'number' ? time_updated : Date.now()
+    if (!byInt.has(r.integration_id)) {
+      const now = Date.now()
+      byInt.set(r.integration_id, {
+        id: r.id,
+        integrationId: r.integration_id,
+        label: r.label,
+        value: r.value,
+        connectorId: typeof r.connector_id === 'string' ? r.connector_id : null,
+        methodId: typeof r.method_id === 'string' ? r.method_id : null,
+        timeCreated: typeof r.time_created === 'number' ? r.time_created : now,
+        timeUpdated: typeof r.time_updated === 'number' ? r.time_updated : now
       })
     }
   }

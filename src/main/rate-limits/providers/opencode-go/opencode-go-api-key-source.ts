@@ -183,10 +183,14 @@ export async function resolveOpenCodeGoApiKey(input: {
   if (!input.environment) {
     const accounts = getManagedDataAccountService()
     accounts.restoreOriginalEnvironment(environment)
-    Object.assign(environment, accounts.launchEnvironment('opencode'))
-    const state = accounts.list('opencode')
-    const active = state.accounts.find((a) => a.id === state.activeAccountId)
-    managedCredentialIds = isSharedOpenCodeAccount(active) ? active.credentialIds : undefined
+    const state = typeof accounts.list === 'function' ? accounts.list('opencode') : undefined
+    const active = state?.accounts.find((a) => a.id === state.activeAccountId)
+    if (active && state) {
+      Object.assign(environment, accounts.environmentForAccount('opencode', active.id, state))
+      managedCredentialIds = isSharedOpenCodeAccount(active) ? active.credentialIds : undefined
+    } else if (!state) {
+      Object.assign(environment, accounts.launchEnvironment('opencode'))
+    }
     // Cache-only: rc-file exports of Finder/service-started hosts live only in the login-shell capture.
     if (!trimmedKey(environment[OPENCODE_API_KEY_ENV])) {
       const shellKey = trimmedKey(

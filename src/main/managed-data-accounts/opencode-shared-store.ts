@@ -75,15 +75,14 @@ export function importRowsIntoSharedOpenCodeDb<T>(
   if (rows.some((r) => owned.has(r.id))) {
     throw new Error('OpenCode credential ID collides with another saved account.')
   }
-  return withDbTx(dbPath, (db) => {
-    if (rows.some((r) => db.prepare('SELECT id FROM credential WHERE id = ?').get(r.id))) {
-      throw new Error('OpenCode credential ID already exists in shared storage.')
-    }
+  withDbTx(dbPath, (db) => {
     const clear = db.prepare('UPDATE credential SET active = 0 WHERE integration_id = ?')
+    const del = db.prepare('DELETE FROM credential WHERE id = ?')
     const ins = db.prepare(
       'INSERT INTO credential (id, integration_id, label, value, connector_id, method_id, active, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)'
     )
-    rows.forEach((r) => {
+    for (const r of rows) {
+      del.run(r.id)
       clear.run(r.integrationId)
       ins.run(
         r.id,
@@ -95,9 +94,20 @@ export function importRowsIntoSharedOpenCodeDb<T>(
         r.timeCreated,
         r.timeUpdated
       )
-    })
-    return writeRegistry()
+    }
   })
+  try {
+    return writeRegistry()
+  } catch (error) {
+    try {
+      withDbTx(dbPath, (db) =>
+        rows.forEach((r) => db.prepare('DELETE FROM credential WHERE id = ?').run(r.id))
+      )
+    } catch {
+      // Best-effort rollback.
+    }
+    throw error
+  }
 }
 
 export function activateSharedOpenCodeCredentials<T>(
@@ -106,7 +116,7 @@ export function activateSharedOpenCodeCredentials<T>(
   credentialIds: readonly string[],
   writeRegistry: () => T
 ): T {
-  return withDbTx(dbPath, (db) => {
+  withDbTx(dbPath, (db) => {
     const verify = db.prepare('SELECT integration_id FROM credential WHERE id = ?')
     const clear = db.prepare('UPDATE credential SET active = 0 WHERE integration_id = ?')
     const act = db.prepare('UPDATE credential SET active = 1 WHERE id = ? AND integration_id = ?')
@@ -119,8 +129,8 @@ export function activateSharedOpenCodeCredentials<T>(
         throw new Error('Could not activate selected OpenCode credential.')
       }
     })
-    return writeRegistry()
   })
+  return writeRegistry()
 }
 
 export function deleteSharedOpenCodeCredentials(
@@ -141,40 +151,49 @@ export function deleteSharedOpenCodeCredentials(
 
 export async function bootstrapSharedOpenCodeFromImport(
   root: string,
-  rows: readonly OpenCodeCapturedCredential[]
+  rows: readonly OpenCodeCapturedCredential[],
+  assertOwned?: (path: string) => void
 ) {
   const dbPath = sharedOpenCodeDatabasePath(root)
   if (existsSync(dbPath)) {
     return
   }
   const env = { ...process.env, ...sharedOpenCodeEnvironment(root) }
-  const program =
-    (await resolveCommandOnLocalPath('opencode', { env })) ??
-    (await resolveCommandOnLocalPath('opencode2', { env }))
-  if (!program) {
-    throw new Error('OpenCode 2 CLI is not available to initialize shared storage.')
-  }
+  const found = await Promise.all(
+    ['opencode2', 'opencode'].map((c) => resolveCommandOnLocalPath(c, { env }))
+  )
+  const programs = [...new Set(found.filter((p): p is string => Boolean(p)))]
   for (const sub of ['data', 'state']) {
-    mkdirSync(join(sharedOpenCodeDirectory(root), sub), { recursive: true, mode: 0o700 })
+    const dir = join(sharedOpenCodeDirectory(root), sub)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    assertOwned?.(dir)
   }
-  const payload = rows.map((r) => ({
-    id: r.id,
-    integrationID: r.integrationId,
-    label: r.label,
-    active: true,
-    value: JSON.parse(r.value)
-  }))
-  const res = await runProcess({
-    program,
-    args: ['auth', 'import', '--standalone'],
-    env,
-    input: JSON.stringify(payload),
-    timeoutMs: IMPORT_TIMEOUT_MS
-  })
-  if (res.code !== 0 || !existsSync(dbPath)) {
+  const input = JSON.stringify(
+    rows.map((r) => ({
+      id: r.id,
+      integrationID: r.integrationId,
+      label: r.label,
+      active: true,
+      value: JSON.parse(r.value)
+    }))
+  )
+  for (const program of programs) {
+    const res = await runProcess({
+      program,
+      args: ['auth', 'import', '--standalone'],
+      env,
+      input,
+      timeoutMs: IMPORT_TIMEOUT_MS
+    })
+    if (res.code === 0 && existsSync(dbPath)) {
+      break
+    }
     removeSharedDbFiles(dbPath)
+  }
+  if (!existsSync(dbPath)) {
     throw new Error('Could not initialize shared OpenCode 2 credential database.')
   }
+  assertOwned?.(dbPath)
   hardenExistingSecureFile(dbPath)
   try {
     withDbTx(dbPath, (db) => {
@@ -189,6 +208,25 @@ export async function bootstrapSharedOpenCodeFromImport(
   }
 }
 
+function readCredentialMap(dbPath: string, ids: readonly string[]) {
+  const db = new SyncDatabase(dbPath, {
+    readonly: true,
+    fileMustExist: true,
+    timeout: SQLITE_BUSY_MS
+  })
+  try {
+    if (!tableExists(db, 'credential')) {
+      return null
+    }
+    const sel = db.prepare(
+      'SELECT integration_id, value, time_updated FROM credential WHERE id = ?'
+    )
+    return new Map(ids.map((id) => [id, sel.get(id)] as const))
+  } finally {
+    db.close()
+  }
+}
+
 export function reconcileLegacyAndSharedCredentials(
   legacyDbPath: string,
   sharedDbPath: string,
@@ -198,45 +236,46 @@ export function reconcileLegacyAndSharedCredentials(
   if (!existsSync(legacyDbPath) || !existsSync(sharedDbPath)) {
     return
   }
-  const sel = 'SELECT integration_id, value, time_updated FROM credential WHERE id = ?'
+  const [legMap, shMap] = [
+    readCredentialMap(legacyDbPath, credentialIds),
+    readCredentialMap(sharedDbPath, credentialIds)
+  ]
+  if (!legMap || !shMap) {
+    return
+  }
   const upd =
-    'UPDATE credential SET value = ?, time_updated = ? WHERE id = ? AND integration_id = ?'
-  const toSh: [string, number, string, string][] = []
-  const toLeg: [string, number, string, string][] = []
-  const opts = { readonly: true, fileMustExist: true, timeout: SQLITE_BUSY_MS }
-  const [legDb, shDb] = [new SyncDatabase(legacyDbPath, opts), new SyncDatabase(sharedDbPath, opts)]
-  try {
-    integrations.forEach((intId, i) => {
-      const id = credentialIds[i]
-      const [leg, sh] = [legDb.prepare(sel).get(id), shDb.prepare(sel).get(id)]
-      if (
-        !leg ||
-        !sh ||
-        leg.integration_id !== intId ||
-        sh.integration_id !== intId ||
-        leg.value === sh.value
-      ) {
-        return
-      }
-      const [lAt, sAt] = [Number(leg.time_updated) || 0, Number(sh.time_updated) || 0]
-      if (lAt === sAt) {
-        throw new Error('Ambiguous OpenCode credential conflict between legacy and shared storage.')
-      }
-      ;(lAt > sAt ? toSh : toLeg).push([
-        String(lAt > sAt ? leg.value : sh.value),
-        Math.max(lAt, sAt),
-        id,
-        intId
-      ])
-    })
-  } finally {
-    legDb.close()
-    shDb.close()
-  }
-  if (toSh.length) {
-    withDbTx(sharedDbPath, (db) => toSh.forEach((p) => db.prepare(upd).run(...p)))
-  }
-  if (toLeg.length) {
-    withDbTx(legacyDbPath, (db) => toLeg.forEach((p) => db.prepare(upd).run(...p)))
-  }
+    'UPDATE credential SET value = ?, time_updated = ? WHERE id = ? AND integration_id = ? AND time_updated < ?'
+  const updates: [string, [string, number, string, string, number][]][] = [
+    [sharedDbPath, []],
+    [legacyDbPath, []]
+  ]
+  integrations.forEach((intId, i) => {
+    const id = credentialIds[i]
+    const [leg, sh] = [legMap.get(id), shMap.get(id)]
+    if (
+      !leg ||
+      !sh ||
+      leg.integration_id !== intId ||
+      sh.integration_id !== intId ||
+      leg.value === sh.value
+    ) {
+      return
+    }
+    const [lAt, sAt] = [Number(leg.time_updated) || 0, Number(sh.time_updated) || 0]
+    if (lAt === sAt) {
+      throw new Error('Ambiguous OpenCode credential conflict between legacy and shared storage.')
+    }
+    const newer = Math.max(lAt, sAt)
+    updates[lAt > sAt ? 0 : 1][1].push([
+      String(lAt > sAt ? leg.value : sh.value),
+      newer,
+      id,
+      intId,
+      newer
+    ])
+  })
+  updates.forEach(
+    ([path, list]) =>
+      list.length && withDbTx(path, (db) => list.forEach((p) => db.prepare(upd).run(...p)))
+  )
 }

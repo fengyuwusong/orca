@@ -15,8 +15,6 @@ export type LegacyAgentSessionAccountHome = {
 
 export type OpenCodeAccountLocator =
   | { kind: 'managed'; managedProfileId: string }
-  // One shared OpenCode 2 database holding all compatible saved accounts' credentials.
-  | { kind: 'shared' }
   // The user's own environment, read at every launch.
   | { kind: 'unmanaged' }
 
@@ -55,18 +53,6 @@ export function requireLegacyAgentSessionAccountHome(
   return home
 }
 
-export function isSharedOpenCodeAccountHome(
-  home: AgentSessionAccountHome | null | undefined
-): home is OpenCodeAgentSessionAccountHome & { locator: { kind: 'shared' } } {
-  return (
-    home !== null &&
-    home !== undefined &&
-    !isLegacyAgentSessionAccountHome(home) &&
-    home.kind === 'opencode' &&
-    home.locator.kind === 'shared'
-  )
-}
-
 export function agentSessionAccountHomesEqual(
   left: AgentSessionAccountHome,
   right: AgentSessionAccountHome
@@ -87,7 +73,7 @@ export function agentSessionAccountHomesEqual(
       left.locator.managedProfileId === right.locator.managedProfileId
     )
   }
-  return left.locator.kind === right.locator.kind
+  return right.locator.kind === 'unmanaged'
 }
 
 /** The account home of `agent` at `path`. */
@@ -186,5 +172,5 @@ export function isAgentSessionAccountHome(value: unknown): value is AgentSession
       PROFILE_ID.test(locator.managedProfileId)
     )
   }
-  return locator.kind === 'shared' || locator.kind === 'unmanaged'
+  return locator.kind === 'unmanaged'
 }

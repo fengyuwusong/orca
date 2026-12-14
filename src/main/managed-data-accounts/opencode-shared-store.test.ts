@@ -14,10 +14,6 @@ import {
   SHARED_OPENCODE_DATA_ACCOUNT_RESUME_ID,
   managedDataAccountResumeEnv
 } from '../../shared/agent-launch/environment/managed-data-account-resume'
-import {
-  environmentForStructuredOpenCodeAccountHome,
-  resolveStructuredOpenCodeAccountHome
-} from '../opencode/accounts/opencode-structured-account-home'
 
 const tempDirs: string[] = []
 const makeTempDir = (prefix: string) => {
@@ -177,12 +173,7 @@ describe.skipIf(process.platform === 'win32')('OpenCode shared database lifecycl
     expect(readActiveRows(sharedDb).some((r) => r.id === 'crd_c_anth')).toBe(false)
 
     await service.select('opencode', null)
-    expect(() =>
-      environmentForStructuredOpenCodeAccountHome(
-        { kind: 'opencode', locator: { kind: 'shared' } },
-        { managedAccounts: service, baseEnvironment: {} }
-      )
-    ).toThrow(/Select a saved OpenCode account/)
+    expect(service.launchEnvironment('opencode')).toEqual({})
 
     await service.remove('opencode', idA)
     expect(readActiveRows(sharedDb).map((r) => r.id)).toEqual(['crd_b_go', 'crd_b_openai'])
@@ -245,7 +236,7 @@ describe.skipIf(process.platform === 'win32')('OpenCode shared database lifecycl
     ).toThrow(/conflict/i)
   })
 
-  it('recognizes shared OpenCode paths in resume env, resolves shared locator for new chats, and guards overlapping legacy/shared processes', async () => {
+  it('recognizes shared OpenCode paths in resume env and reconciles active credential on startup after a crash', async () => {
     expect(
       managedDataAccountResumeEnv({
         agent: 'opencode2',
@@ -256,6 +247,7 @@ describe.skipIf(process.platform === 'win32')('OpenCode shared database lifecycl
 
     const root = makeTempDir('orca-oc-loc-')
     const srcA = makeTempDir('orca-oc-loc-a-')
+    const srcB = makeTempDir('orca-oc-loc-b-')
     createOpenCodeDb(srcA, [
       {
         id: 'crd_a',
@@ -264,12 +256,31 @@ describe.skipIf(process.platform === 'win32')('OpenCode shared database lifecycl
         value: { type: 'key', key: 'k-a' }
       }
     ])
+    createOpenCodeDb(srcB, [
+      {
+        id: 'crd_b',
+        integrationId: 'openai',
+        label: 'b@example.test',
+        value: { type: 'key', key: 'k-b' }
+      }
+    ])
     const service = new ManagedDataAccountService(root)
     await service.add('opencode', srcA, 'A')
+    const addedB = await service.add('opencode', srcB, 'B')
+    const dbPath = sharedOpenCodeDatabasePath(root)
 
-    expect(resolveStructuredOpenCodeAccountHome({ managedAccounts: service })).toEqual({
-      kind: 'opencode',
-      locator: { kind: 'shared' }
-    })
+    // Simulate a crash where accounts.json selected B but SQLite still had A active.
+    const dbMut = new SyncDatabase(dbPath)
+    dbMut.exec("UPDATE credential SET active = CASE WHEN id = 'crd_a' THEN 1 ELSE 0 END")
+    dbMut.close()
+
+    const restarted = new ManagedDataAccountService(root)
+    await restarted.ensureSharedOpenCodeReady()
+    expect(restarted.list('opencode').activeAccountId).toBe(addedB.activeAccountId)
+    const dbCheck = new SyncDatabase(dbPath, { readonly: true })
+    expect(
+      (dbCheck.prepare('SELECT id FROM credential WHERE active = 1').get() as { id: string }).id
+    ).toBe('crd_b')
+    dbCheck.close()
   })
 })

@@ -63,14 +63,25 @@ export class ManagedDataAccountProfileRemoval {
       throw new Error('Could not restrict account metadata backup permissions.')
     }
     let next: ManagedDataAccountsState
+    let quarantined = false
     try {
       next = publish({
         accounts: state.accounts.filter((account) => account.id !== accountId),
         activeAccountId: state.activeAccountId === accountId ? null : state.activeAccountId
       })
+      if (existsSync(directory)) {
+        this.quarantine(directory, pendingDirectory)
+        quarantined = true
+      }
       deleteSharedOpenCodeCredentials(this.root, provider, target.credentialIds, next)
-      this.quarantine(directory, pendingDirectory)
     } catch (error) {
+      if (quarantined && existsSync(pendingDirectory) && !existsSync(directory)) {
+        try {
+          renameSync(pendingDirectory, directory)
+        } catch {
+          // Best-effort restore of quarantined legacy directory.
+        }
+      }
       try {
         renameSync(rollbackPath, metadataPath)
       } catch (rollbackError) {

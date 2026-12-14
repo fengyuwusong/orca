@@ -6,14 +6,12 @@ import {
   getManagedDataAccountService,
   type ManagedDataAccountService
 } from '../../managed-data-accounts/service'
-import { isSharedOpenCodeAccount } from '../../managed-data-accounts/opencode-shared-store'
 import type { AcpAccountBinding } from '../../acp/launch/acp-account-binding'
 
 type AccountReader = Pick<
   ManagedDataAccountService,
   'list' | 'restoreOriginalEnvironment' | 'environmentForAccount'
-> &
-  Partial<Pick<ManagedDataAccountService, 'ensureSharedOpenCodeReady'>>
+>
 
 function restoredEnvironment(
   environment: NodeJS.ProcessEnv,
@@ -43,30 +41,24 @@ function definedEnvironment(
 export function resolveStructuredOpenCodeAccountHome(input: {
   managedAccounts: AccountReader
 }): OpenCodeAgentSessionAccountHome {
-  const state = input.managedAccounts.list('opencode')
-  const active = state.accounts.find((a) => a.id === state.activeAccountId)
-  if (!active) {
-    return { kind: 'opencode', locator: { kind: 'unmanaged' } }
+  const selected = input.managedAccounts.list('opencode').activeAccountId
+  if (selected) {
+    input.managedAccounts.environmentForAccount('opencode', selected)
+    return { kind: 'opencode', locator: { kind: 'managed', managedProfileId: selected } }
   }
-  input.managedAccounts.environmentForAccount('opencode', active.id, state)
-  return isSharedOpenCodeAccount(active)
-    ? { kind: 'opencode', locator: { kind: 'shared' } }
-    : { kind: 'opencode', locator: { kind: 'managed', managedProfileId: active.id } }
+  return { kind: 'opencode', locator: { kind: 'unmanaged' } }
 }
 
 /** Resolve on the current host and apply after inherited overlays. */
 export function environmentForStructuredOpenCodeAccountHome(
   binding: OpenCodeAgentSessionAccountHome,
   input: {
-    managedAccounts: Pick<
-      AccountReader,
-      'environmentForAccount' | 'restoreOriginalEnvironment' | 'list'
-    >
+    managedAccounts: Pick<AccountReader, 'environmentForAccount' | 'restoreOriginalEnvironment'>
     baseEnvironment: NodeJS.ProcessEnv
   }
 ): Record<string, string> {
   const environment = restoredEnvironment(input.baseEnvironment, input.managedAccounts)
-  const { locator } = binding
+  const locator = binding.locator
   if (locator.kind === 'unmanaged') {
     return definedEnvironment(environment)
   }
@@ -74,27 +66,9 @@ export function environmentForStructuredOpenCodeAccountHome(
   delete environment.XDG_STATE_HOME
   delete environment.OPENCODE_DB
   delete environment.OPENCODE_AUTH_CONTENT
-  if (locator.kind === 'shared') {
-    const state = input.managedAccounts.list('opencode')
-    const active = state.accounts.find((a) => a.id === state.activeAccountId)
-    if (!active || !isSharedOpenCodeAccount(active)) {
-      throw new Error('Select a saved OpenCode account to resume this shared conversation.')
-    }
-    return {
-      ...definedEnvironment(environment),
-      ...input.managedAccounts.environmentForAccount('opencode', active.id, state)
-    }
-  }
   return {
     ...definedEnvironment(environment),
-    ...input.managedAccounts.environmentForAccount(
-      'opencode',
-      locator.managedProfileId,
-      undefined,
-      {
-        legacy: true
-      }
-    )
+    ...input.managedAccounts.environmentForAccount('opencode', locator.managedProfileId)
   }
 }
 
@@ -114,10 +88,6 @@ export function openCodeAcpAccountBinding(
         managedAccounts: managedAccounts(),
         baseEnvironment: env
       })
-    },
-    prepare: async () => {
-      const accounts = managedAccounts()
-      await accounts.ensureSharedOpenCodeReady?.()
     }
   }
 }

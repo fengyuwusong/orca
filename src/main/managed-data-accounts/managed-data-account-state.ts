@@ -1,8 +1,13 @@
-import { existsSync, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { join, sep } from 'node:path'
 import { z } from 'zod'
 import { lazyZodSchema } from '../../shared/schema/lazy-zod-schema'
-import type { ManagedDataAccountsState } from '../../shared/agent-accounts/managed-account-types'
+import { restoreManagedDataAccountEnvironment } from '../../shared/agent-launch/environment/managed-data-account-environment'
+import { writeSecureFile } from '../../shared/secure-storage/secure-file'
+import type {
+  ManagedDataAccountProvider,
+  ManagedDataAccountsState
+} from '../../shared/agent-accounts/managed-account-types'
 import SyncDatabase from '../sqlite/sync-database'
 import {
   captureOpenCodeCredentials,
@@ -30,26 +35,85 @@ export const managedDataAccountStateSchema = lazyZodSchema(() =>
   })
 )
 
+export function assertOwnedAccountPath(root: string, path: string): void {
+  if (
+    lstatSync(root).isSymbolicLink() ||
+    lstatSync(path).isSymbolicLink() ||
+    !realpathSync(path).startsWith(realpathSync(root) + sep)
+  ) {
+    throw new Error('Managed account path is outside Orca account storage.')
+  }
+}
+
+export function readAccountStateFile(root: string, path: string): ManagedDataAccountsState {
+  assertOwnedAccountPath(root, path)
+  return managedDataAccountStateSchema.parse(JSON.parse(readFileSync(path, 'utf8')))
+}
+
+export function writeAccountStateFile(
+  root: string,
+  provider: ManagedDataAccountProvider,
+  state: ManagedDataAccountsState
+): ManagedDataAccountsState {
+  const checked = managedDataAccountStateSchema.parse(state)
+  const path = join(root, provider, 'accounts.json')
+  if (existsSync(path)) {
+    assertOwnedAccountPath(root, path)
+  }
+  if (!writeSecureFile(path, JSON.stringify(checked), { durable: true })) {
+    throw new Error('Could not restrict account metadata permissions.')
+  }
+  return checked
+}
+
+export function restoreInlineAuthBaseline(
+  baselines: ReadonlyMap<string, { value: string; selections: Set<string> }>,
+  environment: Record<string, string | undefined>
+): void {
+  const selection = JSON.stringify([
+    environment.ORCA_DATA_ACCOUNT_DATA_HOME,
+    environment.ORCA_DATA_ACCOUNT_STATE_HOME
+  ])
+  const ownsSelection =
+    environment.ORCA_DATA_ACCOUNT_PROVIDER === 'opencode' &&
+    environment.OPENCODE_AUTH_CONTENT === '' &&
+    environment.OPENCODE_DB === 'opencode.db' &&
+    environment.XDG_DATA_HOME === environment.ORCA_DATA_ACCOUNT_DATA_HOME &&
+    environment.XDG_STATE_HOME === environment.ORCA_DATA_ACCOUNT_STATE_HOME
+  restoreManagedDataAccountEnvironment(environment, true, (reference) => {
+    const baseline = baselines.get(reference)
+    return ownsSelection && baseline?.selections.has(selection) ? baseline.value : undefined
+  })
+}
+
+export function notifyAccountListeners(listeners: ReadonlySet<() => void>): void {
+  for (const listener of listeners) {
+    try {
+      listener()
+    } catch {
+      console.warn('[managed-data-accounts] Account change listener failed.')
+    }
+  }
+}
+
 export type SharedOpenCodeCallbacks = {
   root: string
   assertOwned: (path: string) => void
-  writeState: (state: ManagedDataAccountsState) => ManagedDataAccountsState
   persist: (state: ManagedDataAccountsState) => ManagedDataAccountsState
-  notify: () => void
 }
 
-function writeTx<T>(previous: ManagedDataAccountsState, cb: SharedOpenCodeCallbacks, run: () => T) {
-  try {
-    const res = run()
-    cb.notify()
-    return res
-  } catch (error) {
-    try {
-      cb.writeState(previous)
-    } catch {
-      // Best-effort restore.
-    }
-    throw error
+export function reconcileSharedOpenCodeStartup(
+  cb: SharedOpenCodeCallbacks,
+  provider: 'opencode' | 'devin',
+  state: ManagedDataAccountsState
+): void {
+  const active =
+    provider === 'opencode' ? state.accounts.find((a) => a.id === state.activeAccountId) : undefined
+  const dbPath = oc.sharedOpenCodeDatabasePath(cb.root)
+  if (oc.isSharedOpenCodeAccount(active) && existsSync(dbPath)) {
+    cb.assertOwned(dbPath)
+    const { integrations, credentialIds } = active
+    oc.activateSharedOpenCodeCredentials(dbPath, integrations, credentialIds, () => {})
   }
 }
 
@@ -69,10 +133,10 @@ export function openCodeTranscriptEnvironments(
     ...state.accounts.filter((x) => x.id !== state.activeAccountId)
   ]
   for (const a of ordered) {
+    const dir = join(root, 'opencode', a.id.toLowerCase())
     if (!oc.isSharedOpenCodeAccount(a)) {
       envs.push(envForAccount(a.id))
-    } else if (existsSync(join(root, 'opencode', a.id.toLowerCase(), 'data'))) {
-      const dir = join(root, 'opencode', a.id.toLowerCase())
+    } else if (existsSync(join(dir, 'data'))) {
       assertOwned(dir)
       envs.push(oc.accountDataEnv('opencode', dir))
     }
@@ -88,34 +152,46 @@ export async function addSharedOpenCodeAccount(
   sourceDataHome: string
 ): Promise<ManagedDataAccountsState | null> {
   const rows = await captureOpenCodeCredentials(sourceDataHome, null)
-  const [integrations, credentialIds] = [rows.map((r) => r.integrationId), rows.map((r) => r.id)]
-  if (!oc.compatibleWithSharedOpenCodePool(state, integrations)) {
+  if (
+    !oc.compatibleWithSharedOpenCodePool(
+      state,
+      rows.map((r) => r.integrationId)
+    )
+  ) {
     return null
   }
   const dbPath = oc.sharedOpenCodeDatabasePath(cb.root)
-  const next: ManagedDataAccountsState = {
+  const build = (c: typeof rows): ManagedDataAccountsState => ({
     accounts: [
       ...state.accounts,
-      { id, label, integrations, credentialIds, createdAt: Date.now() }
+      {
+        id,
+        label,
+        integrations: c.map((r) => r.integrationId),
+        credentialIds: c.map((r) => r.id),
+        createdAt: Date.now()
+      }
     ],
     activeAccountId: id
-  }
+  })
   if (!existsSync(dbPath)) {
     mkdirSync(oc.sharedOpenCodeDataHome(cb.root), { recursive: true, mode: 0o700 })
     mkdirSync(join(cb.root, 'opencode', 'shared', 'state'), { recursive: true, mode: 0o700 })
     cb.assertOwned(oc.sharedOpenCodeDataHome(cb.root))
-    await captureOpenCodeCredentials(sourceDataHome, oc.sharedOpenCodeDataHome(cb.root))
+    const snap = await captureOpenCodeCredentials(
+      sourceDataHome,
+      oc.sharedOpenCodeDataHome(cb.root)
+    )
     try {
-      return cb.persist(next)
+      return cb.persist(build(snap))
     } catch (error) {
       oc.removeSharedDbFiles(dbPath)
       throw error
     }
   }
+  cb.assertOwned(dbPath)
   const owned = new Set(state.accounts.flatMap((a) => a.credentialIds ?? []))
-  return writeTx(state, cb, () =>
-    oc.importRowsIntoSharedOpenCodeDb(dbPath, rows, owned, () => cb.writeState(next))
-  )
+  return oc.importRowsIntoSharedOpenCodeDb(dbPath, rows, owned, () => cb.persist(build(rows)))
 }
 
 export async function selectOrEnrollOpenCodeAccount(
@@ -131,19 +207,16 @@ export async function selectOrEnrollOpenCodeAccount(
   const dbPath = oc.sharedOpenCodeDatabasePath(cb.root)
   const legacyDb = join(cb.root, 'opencode', target.id.toLowerCase(), 'data/opencode/opencode.db')
   if (oc.isSharedOpenCodeAccount(target)) {
-    const { integrations: ints, credentialIds: ids } = target
-    oc.reconcileLegacyAndSharedCredentials(legacyDb, dbPath, ints, ids)
-    if (!selecting) {
-      if (!existsSync(dbPath)) {
-        throw new Error('Shared OpenCode credential database is missing.')
-      }
-      oc.activateSharedOpenCodeCredentials(dbPath, ints, ids, () => {})
-      return state
+    if (!existsSync(dbPath)) {
+      throw new Error('Shared OpenCode credential database is missing.')
     }
-    const next = { ...state, activeAccountId: target.id }
-    return writeTx(state, cb, () =>
-      oc.activateSharedOpenCodeCredentials(dbPath, ints, ids, () => cb.writeState(next))
-    )
+    cb.assertOwned(dbPath)
+    const { integrations, credentialIds } = target
+    oc.reconcileLegacyAndSharedCredentials(legacyDb, dbPath, integrations, credentialIds)
+    const write = selecting
+      ? () => cb.persist({ ...state, activeAccountId: target.id })
+      : () => state
+    return oc.activateSharedOpenCodeCredentials(dbPath, integrations, credentialIds, write)
   }
   const fallback = () => (selecting ? cb.persist({ ...state, activeAccountId: target.id }) : state)
   if (!existsSync(legacyDb) || !oc.compatibleWithSharedOpenCodePool(state, target.integrations)) {
@@ -151,6 +224,7 @@ export async function selectOrEnrollOpenCodeAccount(
   }
   let rows
   try {
+    cb.assertOwned(legacyDb)
     requireRegularFile(legacyDb)
     const db = new SyncDatabase(legacyDb, { readonly: true, fileMustExist: true, timeout: 1500 })
     try {
@@ -173,16 +247,16 @@ export async function selectOrEnrollOpenCodeAccount(
   }
   if (!existsSync(dbPath)) {
     try {
-      await oc.bootstrapSharedOpenCodeFromImport(cb.root, rows)
+      await oc.bootstrapSharedOpenCodeFromImport(cb.root, rows, cb.assertOwned)
       return cb.persist(enrolled)
     } catch {
+      oc.removeSharedDbFiles(dbPath)
       return fallback()
     }
   }
+  cb.assertOwned(dbPath)
   const owned = new Set(
     state.accounts.filter((a) => a.id !== target.id).flatMap((a) => a.credentialIds ?? [])
   )
-  return writeTx(state, cb, () =>
-    oc.importRowsIntoSharedOpenCodeDb(dbPath, rows, owned, () => cb.writeState(enrolled))
-  )
+  return oc.importRowsIntoSharedOpenCodeDb(dbPath, rows, owned, () => cb.persist(enrolled))
 }
