@@ -1,10 +1,17 @@
+import { execFile } from 'node:child_process'
 import { chmod, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import { clearVersionManagerShimCache } from '../../../shared/shell/command-resolution/version-manager-shims'
 import { resolveAgainAfterRefreshOnMissingProgram } from './structured-agent-command-resolution'
-import { parseRelayLoginEnv } from '../../../wsl-guest/commands/relay-command-env'
+import {
+  buildRelayShCommandLookupScript,
+  parseRelayLoginEnv
+} from '../../../wsl-guest/commands/relay-command-env'
+
+const execFileAsync = promisify(execFile)
 
 const tempDirs: string[] = []
 const makeTempDir = async () => {
@@ -62,7 +69,8 @@ describe('structured-agent-shim-guard', () => {
       { env: (r) => r.env, cwd: () => home, agent: 'grok' }
     )
     expect(kept.command).toBe(inactiveShim)
-    expect(kept.kept).toBe('running')
+    // Downgrades to reattach-only so a dead relay never spawns the inactive shim.
+    expect(kept.kept).toBe('only')
   })
 
   it('clears shim cache before retrying after refreshAfterMiss and parses relay login env', async () => {
@@ -90,14 +98,30 @@ describe('structured-agent-shim-guard', () => {
     )
     expect(resolved.command).toBe(shim)
 
+    // Execute generated POSIX lookup script with PYENV unset; must exit 0 and whitelist parsed env.
+    const script = buildRelayShCommandLookupScript(
+      'grok',
+      '__ORCA_AGENT_PATH__',
+      '__ORCA_AGENT_ENV__'
+    )
+    const { stdout } = await execFileAsync('/bin/sh', ['-c', script], {
+      encoding: 'utf-8',
+      env: {
+        PATH: `${miseDir}:/usr/bin:/bin`,
+        HOME: home,
+        MISE_SHIMS_FALLBACK_TO_INSTALLED: 'true'
+      }
+    })
+    expect(stdout).toContain(`__ORCA_AGENT_PATH__${shim}`)
     expect(
       parseRelayLoginEnv(
-        '__ORCA_AGENT_PATH__/home/u/.local/share/mise/shims/claude\n__ORCA_AGENT_ENV__MISE_SHIMS_FALLBACK_TO_INSTALLED=true\n__ORCA_AGENT_ENV__PYENV_VERSION=3.12\n',
+        `${stdout}\n__ORCA_AGENT_ENV__LD_PRELOAD=/tmp/evil.so\n__ORCA_AGENT_ENV__NODE_OPTIONS=--inspect\n`,
         '__ORCA_AGENT_ENV__'
       )
     ).toEqual({
-      MISE_SHIMS_FALLBACK_TO_INSTALLED: 'true',
-      PYENV_VERSION: '3.12'
+      PATH: `${miseDir}:/usr/bin:/bin`,
+      HOME: home,
+      MISE_SHIMS_FALLBACK_TO_INSTALLED: 'true'
     })
   })
 })

@@ -30,7 +30,6 @@ export async function validateActiveLaunchProgram<
   signal?: AbortSignal
 ): Promise<T> {
   if (
-    resolved.kept === 'running' ||
     resolved.kept === 'only' ||
     (await checkActiveAgentCommand(resolved.command, env, cwd, signal))
   ) {
@@ -39,6 +38,9 @@ export async function validateActiveLaunchProgram<
   const managed = !resolved.configuredProgram && agent ? managedAgentCommandFor(agent) : null
   if (managed) {
     return { ...resolved, command: managed }
+  }
+  if (resolved.kept === 'running') {
+    return { ...resolved, kept: 'only' }
   }
   const isOverride = Boolean(resolved.configuredProgram)
   throw new AgentSessionPreSpawnError(

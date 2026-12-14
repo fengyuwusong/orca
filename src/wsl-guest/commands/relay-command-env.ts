@@ -3,6 +3,7 @@ import { posix, win32 } from 'node:path'
 import { gitCredentialPromptGuardEnv } from '../../shared/git/commands/git-credential-prompt-env'
 import { UNTRANSLATED_GIT_OUTPUT_ENV } from '../../shared/git/commands/git-output-locale'
 import { buildPosixCommandPathLookupScript } from '../../shared/shell/command-resolution/posix-command-path-lookup'
+import { quotePosixShell } from '../../shared/shell/launch/shell-argument-quoting'
 import { SHIM_ENV_KEYS } from '../../shared/shell/command-resolution/version-manager-shims'
 
 const POSIX_RELAY_PATH_FALLBACKS = ['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin']
@@ -173,6 +174,9 @@ export function buildRelayUnattendedGitEnv(
   return env
 }
 
+const SHIM_ENV_KEY_SET = new Set(SHIM_ENV_KEYS)
+const DYNAMIC_SHIM_VERSION_KEY_RE = /^(?:MISE|ASDF)_[A-Z0-9_]+_VERSION$/i
+
 export function parseRelayLoginEnv(output: string, prefix: string): Record<string, string> {
   const env: Record<string, string> = {}
   for (const rawLine of output.split(/\r?\n/)) {
@@ -183,7 +187,10 @@ export function parseRelayLoginEnv(output: string, prefix: string): Record<strin
     const payload = line.slice(prefix.length)
     const eq = payload.indexOf('=')
     if (eq > 0) {
-      env[payload.slice(0, eq)] = payload.slice(eq + 1)
+      const key = payload.slice(0, eq)
+      if (SHIM_ENV_KEY_SET.has(key) || DYNAMIC_SHIM_VERSION_KEY_RE.test(key)) {
+        env[key] = payload.slice(eq + 1)
+      }
     }
   }
   return env
@@ -194,6 +201,8 @@ export function buildRelayShCommandLookupScript(
   pathPrefix: string,
   envPrefix: string
 ): string {
+  const qPath = quotePosixShell(pathPrefix)
+  const qEnv = quotePosixShell(envPrefix)
   // Why: login shells may define aliases or functions that mask the PATH executable.
   return [
     // Skip Windows-mount shims appended by WSL, matching host-side guest-agent detection.
@@ -202,8 +211,8 @@ export function buildRelayShCommandLookupScript(
       { skipWindowsMountDirs: true }
     ),
     'if [ -n "$resolved" ]; then',
-    `printf '${pathPrefix}%s\\n' "$resolved"`,
-    `for _k in ${SHIM_ENV_KEYS.join(' ')}; do eval "_v=\\\${$_k:-}"; [ -n "$_v" ] && printf '${envPrefix}%s=%s\\n' "$_k" "$_v"; done`,
+    `printf '%s%s\\n' ${qPath} "$resolved"`,
+    `for _k in ${SHIM_ENV_KEYS.join(' ')}; do eval "_v=\\\${$_k:-}"; if [ -n "$_v" ]; then printf '%s%s=%s\\n' ${qEnv} "$_k" "$_v"; fi; done`,
     'fi'
   ].join('\n')
 }

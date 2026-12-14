@@ -236,7 +236,9 @@ export async function bareCommandAbsentFromSpawnPath(
   signal?: AbortSignal,
   env?: NodeJS.ProcessEnv
 ): Promise<boolean> {
-  const shimEnv = env ?? (pathEnv !== undefined ? { ...process.env, PATH: pathEnv } : process.env)
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH'
+  const shimEnv =
+    env ?? (pathEnv !== undefined ? { ...process.env, [pathKey]: pathEnv } : process.env)
   if (/[\\/]/.test(program)) {
     return (
       isAbsolute(program) && !(await checkActiveAgentCommand(program, shimEnv, () => cwd, signal))
@@ -264,13 +266,15 @@ export async function resolveAgainAfterRefreshOnMissingProgram<
   const attempt = async (): Promise<T> => {
     const resolved = await waitForPromiseWithSignal(resolve(), signal)
     assertStructuredAgentResolutionCurrent(operation)
-    return validateActiveLaunchProgram(
+    const validated = await validateActiveLaunchProgram(
       resolved,
       search.env(resolved),
       search.cwd,
       search.agent,
       signal
     )
+    assertStructuredAgentResolutionCurrent(operation)
+    return validated
   }
   if (!refreshAfterMiss) {
     return attempt()
@@ -300,6 +304,7 @@ export async function resolveAgainAfterRefreshOnMissingProgram<
           signal
         )))
     ) {
+      assertStructuredAgentResolutionCurrent(operation)
       return resolved
     }
   } catch (error) {
