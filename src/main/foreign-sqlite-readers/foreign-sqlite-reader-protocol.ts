@@ -26,6 +26,7 @@ type OpenCodeGoCredentialRequest = {
   id: number
   kind: 'openCodeGoCredential'
   dbPath: string
+  credentialIds?: readonly string[]
 }
 
 export type CodexStateThreadDescendant = {

@@ -285,12 +285,11 @@ export class ForeignSqliteReaderClient {
       .then((result) => (result.ok ? result.value : null))
   }
 
-  readOpenCodeGoCredential(dbPath: string): Promise<OpenCodeGoStoredCredentialRead> {
-    return this.openCodeGoCredential.read(dbPath, (id) => ({
-      id,
-      kind: 'openCodeGoCredential',
-      dbPath
-    }))
+  readOpenCodeGoCredential(dbPath: string, credentialIds?: readonly string[]) {
+    return this.openCodeGoCredential.read(
+      credentialIds ? `${dbPath}\0${credentialIds.join(',')}` : dbPath,
+      (id) => ({ id, kind: 'openCodeGoCredential', dbPath, credentialIds })
+    )
   }
 
   readOpenCodePromptFailure(

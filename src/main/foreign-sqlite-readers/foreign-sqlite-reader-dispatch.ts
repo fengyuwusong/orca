@@ -34,7 +34,7 @@ export function handleForeignSqliteReaderRequest(
         return {
           id,
           ok: true,
-          value: readOpenCodeGoStoredCredential(request.dbPath)
+          value: readOpenCodeGoStoredCredential(request.dbPath, request.credentialIds)
         }
       case 'codexStateThreadInfo':
         return {

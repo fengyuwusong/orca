@@ -121,8 +121,11 @@ export async function readCursorDesktopProfile(
 }
 
 /** OpenCode writes this database during every session, so a stat stamp would rarely skip the worker. */
-export function readOpenCodeGoCredential(dbPath: string): Promise<OpenCodeGoStoredCredentialRead> {
-  return sharedClient.readOpenCodeGoCredential(dbPath)
+export function readOpenCodeGoCredential(
+  dbPath: string,
+  credentialIds?: readonly string[]
+): Promise<OpenCodeGoStoredCredentialRead> {
+  return sharedClient.readOpenCodeGoCredential(dbPath, credentialIds)
 }
 
 export function readOpenCodePromptFailure(
